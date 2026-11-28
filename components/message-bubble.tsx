@@ -158,6 +158,12 @@ export function MessageBubble({ message, user, isOwn, grouped, highlighted, agen
           </div>
         </div>
 
+        {isAI && message.status && (
+          <span className="px-1 text-[11px] text-muted-foreground">
+            {message.status === 'stopped' ? 'Stopped' : 'Reply cut off'}
+          </span>
+        )}
+
         {/* Feedback buttons for AI messages */}
         {isAI && onFeedback && (
           <div className="flex items-center gap-1 px-1 md:opacity-0 md:group-hover:opacity-100 transition-opacity">
