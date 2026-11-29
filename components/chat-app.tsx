@@ -134,6 +134,23 @@ export function ChatApp() {
   // Leaving the page cancels an in-flight reply so the server stops generating it.
   useEffect(() => () => abortRef.current?.abort(), [])
 
+  // Esc stops a reply wherever focus is, not only in the message box. It is
+  // left alone while a dialog is open or another field is being edited, where
+  // Esc already means "close" or "cancel".
+  useEffect(() => {
+    if (!loading) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (document.querySelector('[role="dialog"]')) return
+      const target = e.target as HTMLElement | null
+      const editing = target?.closest('input, textarea, [contenteditable="true"]')
+      if (editing && target !== inputRef.current) return
+      abortRef.current?.abort()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [loading])
+
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [messages, loading, showReveal])
@@ -316,18 +333,23 @@ export function ChatApp() {
 
       // Stopping is the user's choice, so it is not reported as a failure.
       if (!stopped) {
-        setInput(text)
+        // The message box stays usable while a reply streams, so a follow-up
+        // may already be typed there. Only put the failed message back into
+        // an empty box, and only say it was restored when it was.
+        const restored = !(inputRef.current?.value ?? '').trim()
+        if (restored) setInput(text)
+        const reason =
+          error instanceof ReplyCutOffError
+            ? 'The reply was cut off before it finished.'
+            : error instanceof Error && error.message !== 'Failed to fetch'
+            ? error.message
+            : 'Connection interrupted.'
         setMessages(prev => [
           ...prev,
           {
             id:        nextId(),
             role:      'ai',
-            content:
-              error instanceof ReplyCutOffError
-                ? 'The reply was cut off before it finished. Your message is back in the input. Try sending it again.'
-                : error instanceof Error && error.message !== 'Failed to fetch'
-                ? error.message
-                : 'Connection interrupted. Your message is back in the input. Try sending it again.',
+            content:   `${reason} ${restored ? 'Your message is back in the input. Try sending it again.' : 'Your current draft was kept. Send your earlier message again when ready.'}`,
             timestamp: new Date(),
           },
         ])
@@ -348,9 +370,6 @@ export function ChatApp() {
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault()
       sendMessage()
-    } else if (e.key === 'Escape' && loading) {
-      e.preventDefault()
-      stopReply()
     }
   }
 
