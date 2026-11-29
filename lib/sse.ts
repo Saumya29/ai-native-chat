@@ -6,10 +6,17 @@ export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncGen
   const reader = body.getReader()
   const decoder = new TextDecoder()
   let buffer = ''
+  let finished = false
   try {
     while (true) {
       const { done, value } = await reader.read()
+      finished = done
       buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+      // A chunk can end between the \r and \n of a CRLF. Hold a trailing \r
+      // back until the next chunk shows whether a \n follows it; otherwise the
+      // pair would be read as two line breaks, i.e. a false event boundary.
+      const heldCr = !done && buffer.endsWith('\r')
+      if (heldCr) buffer = buffer.slice(0, -1)
       buffer = buffer.replace(/\r\n?/g, '\n')
 
       let boundary: number
@@ -18,6 +25,7 @@ export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncGen
         buffer = buffer.slice(boundary + 2)
         if (event !== undefined) yield event
       }
+      if (heldCr) buffer += '\r'
 
       if (done) {
         // A final event without its blank line is incomplete: the connection
@@ -26,6 +34,9 @@ export async function* readSseEvents(body: ReadableStream<Uint8Array>): AsyncGen
       }
     }
   } finally {
+    // The consumer can stop early (at `done`, or on an error). Cancel the body
+    // so the connection is not left open, without masking the original error.
+    if (!finished) await reader.cancel().catch(() => {})
     reader.releaseLock()
   }
 }
