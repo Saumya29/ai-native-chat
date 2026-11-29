@@ -13,6 +13,7 @@ export interface ChatMessage {
   agentFor?: string // userId of the human this agent represents
   content: string
   timestamp: Date
+  status?: 'stopped' | 'interrupted' // AI reply that did not finish
 }
 
 export interface ContextItem {

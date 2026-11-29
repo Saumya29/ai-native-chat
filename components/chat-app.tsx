@@ -1,7 +1,7 @@
 'use client'
 
 import { useState, useRef, useEffect, useCallback } from 'react'
-import { PanelRight, PanelRightClose, X, ArrowUp, Zap, Moon, Sun } from 'lucide-react'
+import { PanelRight, PanelRightClose, X, ArrowUp, Square, Zap, Moon, Sun } from 'lucide-react'
 import { useTheme } from 'next-themes'
 import { Drawer, DrawerContent, DrawerTrigger } from '@/components/ui/drawer'
 import {
@@ -14,6 +14,8 @@ import { MessageBubble } from './message-bubble'
 import { ContextSidebar } from './context-sidebar'
 import { DemoPlayer } from './demo-player'
 import { RoomSettingsPanel } from './room-settings'
+import { readSseEvents } from '@/lib/sse'
+import { consumeReply, ReplyCutOffError, ReplyFailedError } from '@/lib/reply-stream'
 
 let msgId = 0
 const nextId = () => `msg-${++msgId}`
@@ -121,11 +123,33 @@ export function ChatApp() {
   const [mobileDrawer,    setMobileDrawer]    = useState(false)
   const [feedback,        setFeedback]        = useState<Map<string, 'up' | 'down'>>(new Map())
   const [postDemo,        setPostDemo]        = useState(false)
+  const [streamingId,     setStreamingId]     = useState<string | null>(null)
   const { theme, setTheme } = useTheme()
 
   const bottomRef  = useRef<HTMLDivElement>(null)
   const inputRef   = useRef<HTMLTextAreaElement>(null)
   const messagesRef = useRef<HTMLDivElement>(null)
+  const abortRef    = useRef<AbortController | null>(null)
+
+  // Leaving the page cancels an in-flight reply so the server stops generating it.
+  useEffect(() => () => abortRef.current?.abort(), [])
+
+  // Esc stops a reply wherever focus is, not only in the message box. It is
+  // left alone while a dialog is open or another field is being edited, where
+  // Esc already means "close" or "cancel".
+  useEffect(() => {
+    if (!loading) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape' || e.defaultPrevented) return
+      if (document.querySelector('[role="dialog"]')) return
+      const target = e.target as HTMLElement | null
+      const editing = target?.closest('input, textarea, [contenteditable="true"]')
+      if (editing && target !== inputRef.current) return
+      abortRef.current?.abort()
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [loading])
 
   useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: 'smooth' })
@@ -215,6 +239,11 @@ export function ChatApp() {
     }
     setLoading(true)
 
+    const controller = new AbortController()
+    abortRef.current = controller
+    let aiMsgId: string | null = null
+    let partial = ''
+
     try {
       const history = [...messages, userMsg]
         .filter(m => m.role !== 'agent')
@@ -230,6 +259,7 @@ export function ChatApp() {
         method:  'POST',
         headers: { 'Content-Type': 'application/json' },
         body:    JSON.stringify({ messages: history, settings: roomSettings }),
+        signal:  controller.signal,
       })
 
       if (!res.ok) {
@@ -238,57 +268,34 @@ export function ChatApp() {
       }
 
       const contentType = res.headers.get('Content-Type') ?? ''
-      const aiMsgId = nextId()
 
       if (contentType.includes('text/event-stream')) {
         // Streaming response: AI is responding
-        const reader = res.body!.getReader()
-        const decoder = new TextDecoder()
-        let buffer = ''
-        let streamedContent = ''
-
-        // Add placeholder AI message immediately
+        const id = nextId()
+        aiMsgId = id
         setMessages(prev => [
           ...prev,
-          { id: aiMsgId, role: 'ai' as const, content: '', timestamp: new Date() },
+          { id, role: 'ai' as const, content: '', timestamp: new Date() },
         ])
+        setStreamingId(id)
 
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split('\n')
-          buffer = lines.pop() ?? ''
-
-          for (const line of lines) {
-            if (!line.startsWith('data: ')) continue
-            const payload = JSON.parse(line.slice(6))
-
-            if (payload.type === 'meta') {
-              if (payload.contextItems?.length) {
-                addContextItems(
-                  payload.contextItems.map((i: Omit<ContextItem, 'addedAt'>) => ({
-                    ...i,
-                    addedAt: new Date(),
-                    messageId: userMsg.id,
-                    ...(i.type === 'task' ? { status: 'open' as const } : {}),
-                  }))
-                )
-                if (!sidebarOpen) setSidebarOpen(true)
-              }
-            } else if (payload.type === 'error') {
-              throw new Error(payload.message ?? 'Reply interrupted')
-            } else if (payload.type === 'text') {
-              streamedContent += payload.content
-              setMessages(prev =>
-                prev.map(m =>
-                  m.id === aiMsgId ? { ...m, content: streamedContent } : m
-                )
-              )
-            }
-          }
-        }
+        await consumeReply(readSseEvents(res.body!), {
+          onMeta: items => {
+            addContextItems(
+              (items as Omit<ContextItem, 'addedAt'>[]).map(i => ({
+                ...i,
+                addedAt: new Date(),
+                messageId: userMsg.id,
+                ...(i.type === 'task' ? { status: 'open' as const } : {}),
+              }))
+            )
+            if (!sidebarOpen) setSidebarOpen(true)
+          },
+          onText: content => {
+            partial = content
+            setMessages(prev => prev.map(m => (m.id === id ? { ...m, content } : m)))
+          },
+        })
       } else {
         // JSON response: AI stayed silent
         const data = await res.json()
@@ -310,20 +317,53 @@ export function ChatApp() {
         }
       }
     } catch (error) {
-      setInput(text)
-      setMessages(prev => [
-        ...prev,
-        {
-          id:        nextId(),
-          role:      'ai',
-          content:   error instanceof Error && error.message !== 'Failed to fetch' ? error.message : 'Connection interrupted. Your message is back in the input. Try sending it again.',
-          timestamp: new Date(),
-        },
-      ])
+      const stopped = controller.signal.aborted
+      if (error instanceof ReplyCutOffError || error instanceof ReplyFailedError) partial = error.partialText
+
+      // Keep whatever text already arrived, labelled as unfinished. An empty
+      // placeholder is removed instead of being left as a blank AI bubble.
+      if (aiMsgId) {
+        const id = aiMsgId
+        setMessages(prev =>
+          partial
+            ? prev.map(m => (m.id === id ? { ...m, content: partial, status: stopped ? 'stopped' as const : 'interrupted' as const } : m))
+            : prev.filter(m => m.id !== id)
+        )
+      }
+
+      // Stopping is the user's choice, so it is not reported as a failure.
+      if (!stopped) {
+        // The message box stays usable while a reply streams, so a follow-up
+        // may already be typed there. Only put the failed message back into
+        // an empty box, and only say it was restored when it was.
+        const restored = !(inputRef.current?.value ?? '').trim()
+        if (restored) setInput(text)
+        const reason =
+          error instanceof ReplyCutOffError
+            ? 'The reply was cut off before it finished.'
+            : error instanceof Error && error.message !== 'Failed to fetch'
+            ? error.message
+            : 'Connection interrupted.'
+        setMessages(prev => [
+          ...prev,
+          {
+            id:        nextId(),
+            role:      'ai',
+            content:   `${reason} ${restored ? 'Your message is back in the input. Try sending it again.' : 'Your current draft was kept. Send your earlier message again when ready.'}`,
+            timestamp: new Date(),
+          },
+        ])
+      }
     } finally {
+      if (abortRef.current === controller) abortRef.current = null
+      setStreamingId(null)
       setLoading(false)
       inputRef.current?.focus()
     }
+  }
+
+  function stopReply() {
+    abortRef.current?.abort()
   }
 
   function handleKeyDown(e: React.KeyboardEvent<HTMLTextAreaElement>) {
@@ -639,8 +679,8 @@ export function ChatApp() {
               )
             })}
 
-            {/* Typing indicator */}
-            {loading && (
+            {/* Typing indicator: only until the streamed reply bubble appears */}
+            {loading && !streamingId && (
               <div className="flex items-end gap-3 mt-5">
                 <div className="w-8 h-8 rounded-full bg-primary flex items-center justify-center shrink-0 shadow-sm">
                   <span className="text-[9px] font-bold text-white">AI</span>
@@ -753,17 +793,29 @@ export function ChatApp() {
               {/* Toolbar row */}
               <div className="flex items-center justify-between px-4 pb-3 pt-1 gap-2">
                 <p className="text-[12px] text-muted-foreground/70">
-                  Enter to send &nbsp;·&nbsp; Shift+Enter for new line
+                  {loading ? 'Esc to stop the reply' : <>Enter to send &nbsp;·&nbsp; Shift+Enter for new line</>}
                 </p>
-                <button
-                  onClick={() => sendMessage()}
-                  disabled={!input.trim() || loading || demoActive}
-                  aria-label="Send message"
-                  className="flex items-center justify-center w-8 h-8 rounded-xl bg-primary text-primary-foreground
-                    hover:opacity-90 active:scale-95 transition-all disabled:opacity-35 shrink-0 shadow-sm"
-                >
-                  <ArrowUp size={15} />
-                </button>
+                {loading ? (
+                  <button
+                    onClick={stopReply}
+                    aria-label="Stop reply"
+                    title="Stop reply (Esc)"
+                    className="flex items-center justify-center w-8 h-8 rounded-xl bg-secondary text-foreground border border-border
+                      hover:bg-secondary/80 active:scale-95 transition-all shrink-0 shadow-sm"
+                  >
+                    <Square size={12} fill="currentColor" />
+                  </button>
+                ) : (
+                  <button
+                    onClick={() => sendMessage()}
+                    disabled={!input.trim() || demoActive}
+                    aria-label="Send message"
+                    className="flex items-center justify-center w-8 h-8 rounded-xl bg-primary text-primary-foreground
+                      hover:opacity-90 active:scale-95 transition-all disabled:opacity-35 shrink-0 shadow-sm"
+                  >
+                    <ArrowUp size={15} />
+                  </button>
+                )}
               </div>
             </div>
           </div>

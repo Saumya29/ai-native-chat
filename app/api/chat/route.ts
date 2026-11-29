@@ -166,6 +166,7 @@ export async function POST(req: Request) {
       schema: decisionSchema,
       system: buildSystemPrompt(settings),
       messages,
+      abortSignal: req.signal,
     })
 
     const latestMessage = [...messages].reverse().find(m => m.role === 'user')?.content ?? ''
@@ -186,9 +187,10 @@ export async function POST(req: Request) {
       model: openai('gpt-4o'),
       system: buildResponsePrompt(settings),
       messages,
+      abortSignal: req.signal,
     })
 
-    const stream = createChatStream(result.fullStream, contextItems)
+    const stream = createChatStream(result.fullStream, contextItems, req.signal)
 
     return new Response(stream, {
       headers: {
@@ -198,6 +200,9 @@ export async function POST(req: Request) {
       },
     })
   } catch (error) {
+    // The user pressed Stop or left the page: the model call was cancelled on
+    // purpose and nobody is waiting for this response.
+    if (req.signal.aborted) return new Response(null, { status: 499 })
     console.error('[mesh] API error:', error)
     return Response.json(
       { error: 'Failed to generate response' },
