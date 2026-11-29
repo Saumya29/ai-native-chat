@@ -15,6 +15,20 @@ export function createChatStream(parts: AsyncIterable<StreamPart>, contextItems:
   const encoder = new TextEncoder()
   const iterator = parts[Symbol.asyncIterator]()
   let cancelled = false
+  const stopped = () => cancelled || Boolean(signal?.aborted)
+
+  // Release the model stream exactly once, whichever path ends the reply.
+  // Cleanup failures are swallowed: the response is already finished.
+  let released = false
+  const release = async () => {
+    if (released) return
+    released = true
+    try {
+      await iterator.return?.()
+    } catch {
+      // nothing left to clean up
+    }
+  }
 
   return new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -23,15 +37,23 @@ export function createChatStream(parts: AsyncIterable<StreamPart>, contextItems:
       }
       try {
         emit({ type: 'meta', shouldRespond: true, contextItems })
-        while (!cancelled) {
+        while (!stopped()) {
           const { done, value: part } = await iterator.next()
-          if (done || cancelled) break
+          if (done || stopped()) break
           if (part.type === 'error') throw part.error ?? new Error('Reply interrupted')
           if (part.type === 'text-delta') emit({ type: 'text', content: part.textDelta })
         }
+        // A reply the client abandoned is not complete, even if the model
+        // stream happened to end cleanly after the abort.
+        if (stopped()) {
+          await release()
+          return
+        }
         emit({ type: 'done' })
       } catch (error) {
-        if (cancelled || signal?.aborted) return
+        if (stopped()) return
+        // Release the model stream on failure too, not only on cancellation.
+        await release()
         console.error('[mesh] Stream error:', error)
         emit({ type: 'error', message: 'The reply was interrupted. Please try again.' })
       } finally {
@@ -42,7 +64,7 @@ export function createChatStream(parts: AsyncIterable<StreamPart>, contextItems:
     },
     async cancel() {
       cancelled = true
-      await iterator.return?.()
+      await release()
     },
   })
 }
