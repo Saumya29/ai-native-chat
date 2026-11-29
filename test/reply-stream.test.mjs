@@ -8,12 +8,12 @@ test('a completed reply returns the joined text and reports progress', async () 
   const seen = []
   const meta = []
   const text = await consumeReply(
-    events([{ type: 'meta', contextItems: [{ type: 'task', text: 'Ship' }] }, { type: 'text', content: 'Hel' }, { type: 'text', content: 'lo' }, { type: 'done' }]),
+    events([{ type: 'meta', contextItems: [{ type: 'task', text: 'Ship' }, { type: 'budget', text: '$4,000' }] }, { type: 'text', content: 'Hel' }, { type: 'text', content: 'lo' }, { type: 'done' }]),
     { onText: t => seen.push(t), onMeta: items => meta.push(items) },
   )
   assert.equal(text, 'Hello')
   assert.deepEqual(seen, ['Hel', 'Hello'])
-  assert.equal(meta[0][0].text, 'Ship')
+  assert.deepEqual(meta, [[{ type: 'task', text: 'Ship' }, { type: 'budget', text: '$4,000' }]])
 })
 
 test('a stream that ends without done is a cut-off reply, keeping the partial text', async () => {
@@ -25,8 +25,8 @@ test('a stream that ends without done is a cut-off reply, keeping the partial te
 
 test('a server error event fails the reply with its message and partial text', async () => {
   await assert.rejects(
-    consumeReply(events([{ type: 'text', content: 'partial' }, { type: 'error', message: 'The reply was interrupted. Please try again.' }])),
-    error => error instanceof ReplyFailedError && error.message.includes('interrupted') && error.partialText === 'partial',
+    consumeReply(events([{ type: 'text', content: 'partial' }, { type: 'error', message: 'Model quota reached for this room.' }])),
+    error => error instanceof ReplyFailedError && error.message === 'Model quota reached for this room.' && error.partialText === 'partial',
   )
 })
 
