@@ -39,9 +39,36 @@ test('CRLF line endings, comments and multi-line data are handled', async () => 
   assert.deepEqual(events, [{ a: 1 }])
 })
 
+test('a CRLF split between chunks is one line break, not an event boundary', async () => {
+  const events = await collect(streamOf(['data: {"a":\r', '\ndata: 1}\r', '\n\r\n']))
+  assert.deepEqual(events, [{ a: 1 }])
+})
+
+test('a lone CR at the very end of the stream still ends the event', async () => {
+  const events = await collect(streamOf(['data: {"a":1}\r\r']))
+  assert.deepEqual(events, [{ a: 1 }])
+})
+
 test('an event cut off by the connection closing is dropped, not half-parsed', async () => {
   const events = await collect(streamOf(['data: {"type":"text","content":"ok"}\n\ndata: {"type":"te']))
   assert.deepEqual(events, [{ type: 'text', content: 'ok' }])
+})
+
+test('a complete done line without its blank line is not treated as done', async () => {
+  const events = await collect(streamOf(['data: {"type":"text","content":"ok"}\n\ndata: {"type":"done"}\n']))
+  assert.deepEqual(events, [{ type: 'text', content: 'ok' }])
+})
+
+test('stopping early cancels the response body', async () => {
+  let cancelled = false
+  const body = new ReadableStream({
+    start(controller) { controller.enqueue(new TextEncoder().encode('data: {"type":"done"}\n\n')) },
+    cancel() { cancelled = true },
+  })
+  for await (const event of readSseEvents(body)) {
+    if (event.type === 'done') break
+  }
+  assert.equal(cancelled, true)
 })
 
 test('malformed JSON fails with a readable error', async () => {
